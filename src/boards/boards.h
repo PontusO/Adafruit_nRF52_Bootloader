@@ -115,6 +115,24 @@ bool button_pressed(uint32_t pin);
 bool is_ota(void);
 
 //--------------------------------------------------------------------+
+// DEBUG UART (TX-only on P1.04, used during DFU bring-up / speed tuning).
+// Separate from CFG_DEBUG, which controls the RTT PRINTF path below --
+// do not conflate the two. Set CFG_DBG_UART to 1 to enable; when 0 the
+// dbg_init()/dbg_printf() call sites compile away to nothing.
+//--------------------------------------------------------------------+
+#ifndef CFG_DBG_UART
+#define CFG_DBG_UART 1
+#endif
+
+#if CFG_DBG_UART
+void dbg_init(void);
+void dbg_printf(const char *fmt, ...);
+#else
+#define dbg_init()       ((void) 0)
+#define dbg_printf(...)  ((void) 0)
+#endif
+
+//--------------------------------------------------------------------+
 // Display
 //--------------------------------------------------------------------+
 #ifdef DISPLAY_PIN_SCK

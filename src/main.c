@@ -117,7 +117,6 @@ extern void tusb_hal_nrf_power_event(uint32_t event);
 #define DFU_DBL_RESET_DELAY             500
 #define DFU_DBL_RESET_MEM               0x20007F7C
 
-#define BOOTLOADER_VERSION_REGISTER     NRF_TIMER2->CC[0]
 #define DFU_SERIAL_STARTUP_INTERVAL     1000
 
 // Allow for using reset button essentially to swap between application and bootloader.
@@ -166,11 +165,11 @@ int main(void) {
   // Note: skip it for now since this will prevent us to change the size of bootloader in the future
   // bootloader_mbr_addrs_populate();
 
-  // Save bootloader version to pre-defined register, retrieved by application
-  // TODO move to CF2
-  BOOTLOADER_VERSION_REGISTER = (MK_BOOTLOADER_VERSION);
-
   board_init();
+  dbg_init();    // TX-only UART on P1.04 for diagnostic output
+  dbg_printf("=== BOOTLOADER ENTRY (reset reason: 0x%08lX, gpregret: 0x%02X) ===\r\n",
+             (unsigned long)NRF_POWER->RESETREAS,
+             (unsigned)NRF_POWER->GPREGRET);
   bootloader_init();
   PRINTF("Bootloader Start\r\n");
   led_state(STATE_BOOTLOADER_STARTED);
@@ -307,6 +306,15 @@ static void check_dfu_mode(void) {
 
     if (_ota_dfu) {
       sd_softdevice_disable();
+      // After a BLE OTA DFU, force a full chip reset rather than the warm
+      // direct-jump path that follows. The SD was just enabled+disabled and
+      // various peripherals (USB in particular) retain state from that
+      // session, which makes the new application's startup unreliable
+      // (e.g. `while (!Serial)` hangs because the USB host doesn't see a
+      // re-enumeration). NVIC_SystemReset gives the new app a clean cold
+      // boot identical to a power-on, which is the contract the application
+      // and BSP are designed against. Adds ~500 ms boot time, well worth it.
+      NVIC_SystemReset();
     } else {
       usb_teardown();
     }
@@ -466,15 +474,102 @@ void SD_EVT_IRQHandler(void) {
 }
 
 //--------------------------------------------------------------------+
-// RTT printf retarget for Debug
+// Debug UART (TX-only, P1.04 @ 115200 8N1)
 //--------------------------------------------------------------------+
-#ifdef CFG_DEBUG
-#include "SEGGER_RTT.h"
+// Blocking debug log used during DFU bring-up / throughput tuning. Gated
+// by CFG_DBG_UART (declared in boards.h) so it can be compiled out for
+// shipping builds without touching call sites. Separate from CFG_DEBUG
+// (RTT path) -- the release bootloader needs to stay at flash 0xF4000;
+// a DEBUG-mode bootloader at 0xEA000 overlaps the application's
+// InternalFileSystem (LFS_FLASH_ADDR 0xED000) which corrupts the
+// bootloader on the first FS write.
+#if CFG_DBG_UART
 
-__attribute__ ((used)) int _write (int fhdl, const void *buf, size_t count) {
-  (void) fhdl;
-  SEGGER_RTT_Write(0, (char*) buf, (int) count);
-  return count;
+#define DBG_UART_TX_PIN  ((1 << 5) | 4)   // P1.04, encoded as PSEL (port<<5)|pin
+
+void dbg_init(void) {
+  // Make sure UART0 is fully off before reconfiguring.
+  NRF_UART0->ENABLE        = UART_ENABLE_ENABLE_Disabled;
+  NRF_UART0->PSEL.TXD      = DBG_UART_TX_PIN;
+  NRF_UART0->PSEL.RXD      = 0xFFFFFFFFU;          // disconnected
+  NRF_UART0->PSEL.CTS      = 0xFFFFFFFFU;
+  NRF_UART0->PSEL.RTS      = 0xFFFFFFFFU;
+  NRF_UART0->BAUDRATE      = UART_BAUDRATE_BAUDRATE_Baud115200;
+  NRF_UART0->CONFIG        = (UART_CONFIG_HWFC_Disabled << UART_CONFIG_HWFC_Pos)
+                           | (UART_CONFIG_PARITY_Excluded << UART_CONFIG_PARITY_Pos);
+  NRF_UART0->ENABLE        = UART_ENABLE_ENABLE_Enabled;
+  NRF_UART0->EVENTS_TXDRDY = 0;
+  NRF_UART0->TASKS_STARTTX = 1;
 }
 
-#endif
+static inline void dbg_putc(char c) {
+  NRF_UART0->TXD = (uint8_t) c;
+  while (NRF_UART0->EVENTS_TXDRDY == 0) { /* spin */ }
+  NRF_UART0->EVENTS_TXDRDY = 0;
+}
+
+// Tiny printf-like for debug output -- avoids retargeting newlib's _write
+// (which conflicts with libnosys's stub when -specs=nosys.specs is on).
+// Supported conversions: %s %c %d %u %x %X %lu %lx %lX %08X %08lX %p.
+// No floats, no field widths besides leading zero-padding, no precision.
+#include <stdarg.h>
+
+static void dbg_puts(const char *s) {
+  for (; *s; s++) {
+    if (*s == '\n') dbg_putc('\r');
+    dbg_putc(*s);
+  }
+}
+
+static void dbg_put_uint(unsigned long v, unsigned base, int width, int pad_zero) {
+  char buf[16];
+  int n = 0;
+  if (v == 0) { buf[n++] = '0'; }
+  while (v) {
+    unsigned d = v % base;
+    buf[n++] = (d < 10) ? ('0' + d) : ('A' + d - 10);
+    v /= base;
+  }
+  while (n < width) buf[n++] = pad_zero ? '0' : ' ';
+  while (n--) dbg_putc(buf[n]);
+}
+
+void dbg_printf(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  for (; *fmt; fmt++) {
+    if (*fmt != '%') { dbg_putc(*fmt); if (*fmt == '\n') dbg_putc('\r' ^ '\r'); continue; }
+    fmt++;
+    int pad_zero = 0, width = 0, is_long = 0;
+    if (*fmt == '0') { pad_zero = 1; fmt++; }
+    while (*fmt >= '0' && *fmt <= '9') { width = width*10 + (*fmt - '0'); fmt++; }
+    if (*fmt == 'l') { is_long = 1; fmt++; }
+    switch (*fmt) {
+      case 's': dbg_puts(va_arg(ap, const char *)); break;
+      case 'c': dbg_putc((char) va_arg(ap, int)); break;
+      case 'd': {
+        long v = is_long ? va_arg(ap, long) : va_arg(ap, int);
+        if (v < 0) { dbg_putc('-'); v = -v; }
+        dbg_put_uint((unsigned long) v, 10, width, pad_zero);
+        break;
+      }
+      case 'u':
+        dbg_put_uint(is_long ? va_arg(ap, unsigned long)
+                              : va_arg(ap, unsigned int), 10, width, pad_zero);
+        break;
+      case 'x': case 'X':
+        dbg_put_uint(is_long ? va_arg(ap, unsigned long)
+                              : va_arg(ap, unsigned int), 16, width, pad_zero);
+        break;
+      case 'p':
+        dbg_puts("0x");
+        dbg_put_uint((unsigned long) va_arg(ap, void *), 16, 8, 1);
+        break;
+      default:
+        dbg_putc('%'); dbg_putc(*fmt);
+    }
+  }
+  va_end(ap);
+}
+
+#endif // CFG_DBG_UART

@@ -65,11 +65,15 @@ static void pstorage_callback_handler(pstorage_handle_t * p_handle,
                                       uint8_t           * p_data,
                                       uint32_t            data_len)
 {
+    dbg_printf("settings_cb: op=%u res=%lu state=%u\r\n",
+               (unsigned)op_code, (unsigned long)result, (unsigned)m_update_status);
+
     // If we are in BOOTLOADER_SETTINGS_SAVING state and we receive an PSTORAGE_STORE_OP_CODE
     // response then settings has been saved and update has completed.
     if ((m_update_status == BOOTLOADER_SETTINGS_SAVING) && (op_code == PSTORAGE_STORE_OP_CODE))
     {
         m_update_status = BOOTLOADER_COMPLETE;
+        dbg_printf("settings_cb: -> BOOTLOADER_COMPLETE\r\n");
     }
 
     APP_ERROR_CHECK(result);
@@ -155,10 +159,18 @@ bool bootloader_app_is_valid(void)
 
   enum { EMPTY_FLASH = 0xFFFFFFFFUL };
 
+  dbg_printf("app_is_valid: app[0]=0x%08lX app[1]=0x%08lX bank_0=0x%X crc=0x%04X size=%lu\r\n",
+             (unsigned long)*((uint32_t *)app_addr),
+             (unsigned long)*((uint32_t *)(app_addr+4)),
+             (unsigned)p_bootloader_settings->bank_0,
+             (unsigned)p_bootloader_settings->bank_0_crc,
+             (unsigned long)p_bootloader_settings->bank_0_size);
+
   // Application is invalid if first 2 words are all 0xFFFFFFF
   if ( *((uint32_t *)app_addr    ) == EMPTY_FLASH &&
        *((uint32_t *)(app_addr+4)) == EMPTY_FLASH )
   {
+    dbg_printf("app_is_valid: false (empty vector table)\r\n");
     return false;
   }
 
@@ -178,18 +190,24 @@ bool bootloader_app_is_valid(void)
     success = (image_crc == p_bootloader_settings->bank_0_crc);
   }
 
+  dbg_printf("app_is_valid: %d\r\n", (int)success);
   return success;
 }
 
 
 static void bootloader_settings_save(bootloader_settings_t * p_settings)
 {
+  dbg_printf("settings_save: ota=%d size=%u addr=0x%08lX\r\n",
+             (int)is_ota(), (unsigned)sizeof(bootloader_settings_t),
+             (unsigned long)m_bootsettings_handle.block_id);
   if ( is_ota() )
   {
     uint32_t err_code = pstorage_clear(&m_bootsettings_handle, sizeof(bootloader_settings_t));
+    dbg_printf("settings_save: pstorage_clear -> %lu\r\n", (unsigned long)err_code);
     APP_ERROR_CHECK(err_code);
 
     err_code = pstorage_store(&m_bootsettings_handle, (uint8_t *) p_settings, sizeof(bootloader_settings_t), 0);
+    dbg_printf("settings_save: pstorage_store -> %lu\r\n", (unsigned long)err_code);
     APP_ERROR_CHECK(err_code);
   }
   else
@@ -217,6 +235,9 @@ void bootloader_dfu_update_process(dfu_update_status_t update_status)
     settings.bank_1      = BANK_INVALID_APP;
 
     m_update_status      = BOOTLOADER_SETTINGS_SAVING;
+    dbg_printf("APP_COMPLETE: bank_0=0x%X crc=0x%04X size=%lu\r\n",
+               (unsigned)settings.bank_0, (unsigned)settings.bank_0_crc,
+               (unsigned long)settings.bank_0_size);
     bootloader_settings_save(&settings);
   }
   else if (update_status.status_code == DFU_UPDATE_SD_COMPLETE)
@@ -356,6 +377,13 @@ uint32_t bootloader_dfu_start(bool ota, uint32_t timeout_ms, bool cancel_timeout
 
 void bootloader_app_start(void)
 {
+#if CFG_DBG_UART
+  uint32_t _app_addr_for_log = is_sd_existed() ? SD_SIZE_GET(MBR_SIZE) : MBR_SIZE;
+  dbg_printf("bootloader_app_start: addr=0x%08lX sd=%d first8=%08lX %08lX\r\n",
+             (unsigned long)_app_addr_for_log, (int)is_sd_existed(),
+             (unsigned long)*((uint32_t *)_app_addr_for_log),
+             (unsigned long)*((uint32_t *)(_app_addr_for_log + 4)));
+#endif
   // Disable all interrupts
   NVIC->ICER[0]=0xFFFFFFFF;
   NVIC->ICPR[0]=0xFFFFFFFF;

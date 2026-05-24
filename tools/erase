@@ -1,0 +1,3 @@
+#!/bin/bash
+
+openocd -f interface/cmsis-dap.cfg -f target/nrf52.cfg -c init -c "reset init" -c halt -c "nrf5 mass_erase" -c exit

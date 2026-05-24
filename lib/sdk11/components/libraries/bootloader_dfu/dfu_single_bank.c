@@ -25,7 +25,7 @@
 #include "dfu_init.h"
 #include "sdk_common.h"
 
-#include "boards.h"
+#include "boards.h"   // dbg_printf
 
 static dfu_state_t                  m_dfu_state;                /**< Current DFU state. */
 static uint32_t                     m_image_size;               /**< Size of the image that will be transmitted. */
@@ -191,6 +191,9 @@ static uint32_t dfu_activate_app(void)
 {
     uint32_t            err_code = NRF_SUCCESS;
     dfu_update_status_t update_status;
+
+    dbg_printf("dfu_activate_app: enter, m_image_crc=0x%04X app_size=%lu\r\n",
+               (unsigned)m_image_crc, (unsigned long)m_start_packet.app_image_size);
 
     memset(&update_status, 0, sizeof(dfu_update_status_t ));
     update_status.status_code = DFU_UPDATE_APP_COMPLETE;
@@ -462,6 +465,8 @@ uint32_t dfu_init_pkt_handle(dfu_update_packet_t * p_packet)
 uint32_t dfu_image_validate()
 {
     uint32_t err_code;
+    dbg_printf("dfu_image_validate: state=%u m_data_received=%lu m_image_size=%lu\r\n",
+               (unsigned)m_dfu_state, (unsigned long)m_data_received, (unsigned long)m_image_size);
 
     switch (m_dfu_state)
     {
@@ -469,22 +474,24 @@ uint32_t dfu_image_validate()
             // Check if the application image write has finished.
             if (m_data_received != m_image_size)
             {
-                // Image not yet fully transfered by the peer or the peer has attempted to write
-                // too much data. Hence the validation should fail.
                 err_code = NRF_ERROR_INVALID_STATE;
+                dbg_printf("dfu_image_validate: size mismatch -> INVALID_STATE\r\n");
             }
             else
             {
                 m_dfu_state = DFU_STATE_VALIDATE;
 
                 err_code = dfu_init_postvalidate((uint8_t *)mp_storage_handle_active->block_id, m_image_size);
+                dbg_printf("dfu_image_validate: postvalidate -> %lu\r\n", (unsigned long)err_code);
                 VERIFY_SUCCESS(err_code);
                 m_dfu_state = DFU_STATE_WAIT_4_ACTIVATE;
+                dbg_printf("dfu_image_validate: state -> WAIT_4_ACTIVATE (%u)\r\n", (unsigned)m_dfu_state);
             }
             break;
 
         default:
             err_code = NRF_ERROR_INVALID_STATE;
+            dbg_printf("dfu_image_validate: bad state, INVALID_STATE\r\n");
             break;
     }
 
@@ -495,15 +502,19 @@ uint32_t dfu_image_validate()
 uint32_t dfu_image_activate()
 {
     uint32_t err_code;
+    dbg_printf("dfu_image_activate: state=%u activate_fn=%p\r\n",
+               (unsigned)m_dfu_state, (void *)m_functions.activate);
 
     switch (m_dfu_state)
     {
         case DFU_STATE_WAIT_4_ACTIVATE:
             err_code = m_functions.activate();
+            dbg_printf("dfu_image_activate: activate() -> %lu\r\n", (unsigned long)err_code);
             break;
 
         default:
             err_code = NRF_ERROR_INVALID_STATE;
+            dbg_printf("dfu_image_activate: bad state -> INVALID_STATE\r\n");
             break;
     }
 

@@ -15,7 +15,7 @@
 #include "dfu.h"
 #include <dfu_types.h>
 #include <stddef.h>
-#include "boards.h"
+#include "boards.h"   // dbg_printf
 #include "nrf.h"
 #include "nrf_sdm.h"
 #include "nrf_gpio.h"
@@ -535,7 +535,9 @@ static void on_dfu_evt(ble_dfu_t * p_dfu, ble_dfu_evt_t * p_evt)
     switch (p_evt->ble_dfu_evt_type)
     {
         case BLE_DFU_VALIDATE:
+            dbg_printf("on_dfu_evt: BLE_DFU_VALIDATE\r\n");
             err_code = dfu_image_validate();
+            dbg_printf("on_dfu_evt: validate ret=%lu\r\n", (unsigned long)err_code);
 
             // Translate the err_code returned by the above function to DFU Response Value.
             resp_val = nrf_err_code_translate(err_code, BLE_DFU_VALIDATE_PROCEDURE);
@@ -545,12 +547,13 @@ static void on_dfu_evt(ble_dfu_t * p_dfu, ble_dfu_evt_t * p_evt)
             break;
 
         case BLE_DFU_ACTIVATE_N_RESET:
+            dbg_printf("on_dfu_evt: BLE_DFU_ACTIVATE_N_RESET\r\n");
             err_code = dfu_transport_ble_close();
+            dbg_printf("on_dfu_evt: ble_close ret=%lu\r\n", (unsigned long)err_code);
             APP_ERROR_CHECK(err_code);
 
-            // With the S110 Flash API it is safe to initiate the activate before connection is
-            // fully closed.
             err_code = dfu_image_activate();
+            dbg_printf("on_dfu_evt: dfu_image_activate ret=%lu\r\n", (unsigned long)err_code);
             if (err_code != NRF_SUCCESS)
             {
                 dfu_reset();
