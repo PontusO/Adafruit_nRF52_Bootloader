@@ -32,6 +32,63 @@ In addition, there is also lots of other 3rd-party boards which are added by oth
 - Self-upgradable via Serial and OTA
 - DFU using UF2 (https://github.com/Microsoft/uf2) (application only)
 - Auto-enter DFU briefly on startup for DTR auto-reset trick (832 only)
+- High-speed BLE DFU transport (MTU 247 + DLE 251 + extended connection events)
+- Optional QSPI external-flash app backup with auto-rollback on interrupted DFU
+
+## High-speed BLE DFU and external-flash rollback
+
+This fork extends the BLE OTA DFU path with two enhancements aimed at
+production deployments shipping larger application images.
+
+### High-speed BLE DFU
+
+The BLE DFU transport has been tuned for maximum throughput on nRF52840:
+
+- **ATT MTU 247** — 244-byte payload per write (12x the legacy 20 B)
+- **LE Data Length Extension** — 251-byte LL PDUs negotiated automatically
+- **Connection event length 30 ms** — packs more PDUs per radio event
+- **pstorage command queue depth 32** — the host can sustain larger
+  packet-receipt-notification intervals without backpressure stalls
+
+Result on nRF52840 + S140: a ~200 KB application image transfers in roughly
+10 seconds over BLE — about an order of magnitude faster than the stock
+configuration.
+
+The negotiation is fully backwards-compatible. Hosts that don't request the
+larger MTU/DLE keep operating at their previous chunk size; the bootloader
+just runs slower. Existing host applications written against the upstream
+bootloader continue to work without changes.
+
+### QSPI external-flash app backup with auto-rollback
+
+On boards that opt in via `HAVE_QSPI_BACKUP = 1` in their `board.mk`, the
+bootloader copies the running application to an external QSPI flash chip
+immediately before erasing internal flash for a new BLE DFU. If the DFU is
+interrupted (power loss, link drop, validation failure) and the device
+reboots with an invalid app, the bootloader automatically restores the
+previous application from the QSPI backup before any DFU recovery prompt.
+Once a fresh DFU completes successfully, the backup is invalidated.
+
+This makes BLE OTA updates power-loss-survivable without sacrificing
+internal flash space for a swap region — the backup lives in external
+memory.
+
+**Requirements:**
+
+- An external QSPI flash chip wired to the nRF52840's QSPI pins.
+  The driver currently supports Winbond W25Q-family parts (W25Q64JV
+  verified); other JEDEC-compatible parts can be added by extending the
+  ID check in `src/qspi_flash.c`.
+- The board's `board.h` defines `QSPI_PIN_SCK`, `QSPI_PIN_CS`, and
+  `QSPI_PIN_IO0` through `QSPI_PIN_IO3`.
+- The board's `board.mk` sets `HAVE_QSPI_BACKUP = 1`.
+- The bootloader region is shifted 16 KB lower (start address `0xF0000`
+  instead of `0xF4000`) to make room for the QSPI driver code. A
+  companion linker change is therefore required in the application BSP
+  so the application's `FLASH` region ends at `0xF0000` rather than
+  `0xF4000`.
+
+Currently enabled on: `ilabs_connectivity_840_lte`.
 
 ## How to use
 
