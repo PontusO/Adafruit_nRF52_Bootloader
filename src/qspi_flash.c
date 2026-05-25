@@ -134,9 +134,12 @@ bool qspi_flash_init(void)
     nrfx_qspi_uninit();
     if (!qspi_open(NRF_QSPI_READOC_READ4O, NRF_QSPI_WRITEOC_PP4O))
     {
+        dbg_printf("qspi: quad re-init failed\r\n");
         return false;
     }
 
+    dbg_printf("qspi: init ok (W25Q JEDEC %02X %02X %02X)\r\n",
+               jedec[0], jedec[1], jedec[2]);
     s_qspi_active = true;
     return true;
 }
@@ -193,17 +196,34 @@ bool qspi_backup_save_current_app(void)
     bootloader_settings_t const *p_settings;
     bootloader_util_settings_get(&p_settings);
 
-    if (p_settings->bank_0 != BANK_VALID_APP) return false;
+    if (p_settings->bank_0 != BANK_VALID_APP)
+    {
+        dbg_printf("qspi: backup skip — bank_0 not valid (0x%X)\r\n",
+                   p_settings->bank_0);
+        return false;
+    }
     uint32_t app_size = p_settings->bank_0_size;
-    if (app_size == 0 || app_size > QSPI_BACKUP_IMAGE_MAX) return false;
+    if (app_size == 0 || app_size > QSPI_BACKUP_IMAGE_MAX)
+    {
+        dbg_printf("qspi: backup skip — bad size %lu\r\n",
+                   (unsigned long)app_size);
+        return false;
+    }
 
-    if (!qspi_flash_init()) return false;
+    dbg_printf("qspi: backup start, app_size=%lu\r\n", (unsigned long)app_size);
+
+    if (!qspi_flash_init())
+    {
+        dbg_printf("qspi: backup abort — init failed\r\n");
+        return false;
+    }
 
     /* Erase header sector first — partial writes after this point are
      * automatically invalidated by the missing magic on next boot. */
     if (!qspi_flash_erase_range(QSPI_BACKUP_HEADER_ADDR,
                                 QSPI_BACKUP_IMAGE_ADDR + round_up_4k(app_size)))
     {
+        dbg_printf("qspi: backup abort — erase failed\r\n");
         qspi_flash_deinit();
         return false;
     }
@@ -224,6 +244,8 @@ bool qspi_backup_save_current_app(void)
 
         if (!qspi_flash_program(QSPI_BACKUP_IMAGE_ADDR + off, s_buf, wlen))
         {
+            dbg_printf("qspi: backup abort — program failed at off=%lu\r\n",
+                       (unsigned long)off);
             qspi_flash_deinit();
             return false;
         }
@@ -249,12 +271,17 @@ bool qspi_backup_save_current_app(void)
     memcpy(s_buf, &hdr, sizeof(hdr));
     bool ok = qspi_flash_program(QSPI_BACKUP_HEADER_ADDR, s_buf, sizeof(hdr));
 
+    dbg_printf("qspi: backup %s (size=%lu crc=0x%04X)\r\n",
+               ok ? "ok" : "header-write failed",
+               (unsigned long)app_size, crc);
+
     qspi_flash_deinit();
     return ok;
 }
 
 bool qspi_backup_check_and_restore(void)
 {
+    dbg_printf("qspi: restore check\r\n");
     if (!qspi_flash_init()) return false;
 
     qspi_backup_header_t hdr;
@@ -262,6 +289,7 @@ bool qspi_backup_check_and_restore(void)
     memcpy(s_buf, &hdr, sizeof hdr);
     if (!qspi_flash_read(QSPI_BACKUP_HEADER_ADDR, s_buf, sizeof(hdr)))
     {
+        dbg_printf("qspi: restore — header read failed\r\n");
         qspi_flash_deinit();
         return false;
     }
@@ -279,9 +307,13 @@ bool qspi_backup_check_and_restore(void)
         hdr.app_size >  QSPI_BACKUP_IMAGE_MAX ||
         hdr.header_crc16 != hdr_crc_expected)
     {
+        dbg_printf("qspi: no valid backup (magic=0x%08lX size=%lu)\r\n",
+                   (unsigned long)hdr.magic, (unsigned long)hdr.app_size);
         qspi_flash_deinit();
         return false;
     }
+    dbg_printf("qspi: backup found, size=%lu crc=0x%04X — restoring\r\n",
+               (unsigned long)hdr.app_size, (unsigned)hdr.app_crc16);
 
     /* Stream-validate app CRC before we touch internal flash. */
     uint16_t crc = 0;
@@ -346,13 +378,19 @@ bool qspi_backup_check_and_restore(void)
     nrfx_nvmc_page_erase(BOOTLOADER_SETTINGS_ADDRESS);
     nrfx_nvmc_words_write(BOOTLOADER_SETTINGS_ADDRESS, &s, sizeof(s) / 4);
 
+    dbg_printf("qspi: restore done\r\n");
     qspi_flash_deinit();
     return true;
 }
 
 void qspi_backup_invalidate(void)
 {
-    if (!qspi_flash_init()) return;
-    (void) qspi_flash_erase_4k(QSPI_BACKUP_HEADER_ADDR);
+    if (!qspi_flash_init())
+    {
+        dbg_printf("qspi: invalidate skipped — init failed\r\n");
+        return;
+    }
+    bool ok = qspi_flash_erase_4k(QSPI_BACKUP_HEADER_ADDR);
+    dbg_printf("qspi: backup invalidated (%s)\r\n", ok ? "ok" : "erase failed");
     qspi_flash_deinit();
 }

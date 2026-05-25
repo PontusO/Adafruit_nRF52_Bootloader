@@ -188,17 +188,11 @@ int main(void) {
     led_state(STATE_WRITING_FINISHED);
   }
 
-  // Check all inputs and enter DFU if needed
-  // Return when DFU process is complete (or not entered at all)
-  check_dfu_mode();
-
-  // Reset peripherals
-  board_teardown();
-
 #if HAVE_QSPI_BACKUP
   // If the internal app is invalid (failed/interrupted DFU), attempt to
-  // restore the previous app from the QSPI backup. Silent no-op if no usable
-  // backup exists or the QSPI chip is unresponsive.
+  // restore the previous app from the QSPI backup before check_dfu_mode()
+  // sees the invalid app and forces recovery-DFU entry. Silent no-op when
+  // no usable backup exists or the QSPI chip is unresponsive.
   if ( !bootloader_app_is_valid() )
   {
     if ( qspi_backup_check_and_restore() )
@@ -207,6 +201,13 @@ int main(void) {
     }
   }
 #endif
+
+  // Check all inputs and enter DFU if needed
+  // Return when DFU process is complete (or not entered at all)
+  check_dfu_mode();
+
+  // Reset peripherals
+  board_teardown();
 
   /* Jump to application if valid
    * "Master Boot Record and SoftDevice initializaton procedure"
