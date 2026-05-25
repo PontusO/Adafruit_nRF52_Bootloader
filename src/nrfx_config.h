@@ -16,6 +16,11 @@
 #define NRFX_PWM2_ENABLED   0
 #define NRFX_PWM3_ENABLED   0
 
+// QSPI (used by HAVE_QSPI_BACKUP boards; nrfx_qspi.c is only linked when the
+// Makefile sees HAVE_QSPI_BACKUP=1, so enabling unconditionally is free).
+#define NRFX_QSPI_ENABLED   1
+#define NRFX_QSPI_DEFAULT_CONFIG_IRQ_PRIORITY 7
+
 // UART
 #ifdef NRF52832_XXAA
 #define NRFX_UART_ENABLED   1

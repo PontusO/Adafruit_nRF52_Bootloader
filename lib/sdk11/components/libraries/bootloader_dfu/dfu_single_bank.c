@@ -27,6 +27,10 @@
 
 #include "boards.h"   // dbg_printf
 
+#if HAVE_QSPI_BACKUP
+#include "qspi_flash.h"
+#endif
+
 static dfu_state_t                  m_dfu_state;                /**< Current DFU state. */
 static uint32_t                     m_image_size;               /**< Size of the image that will be transmitted. */
 
@@ -88,6 +92,15 @@ static void pstorage_callback_handler(pstorage_handle_t * p_handle,
  */
 static void dfu_prepare_func_app_erase(uint32_t image_size)
 {
+#if HAVE_QSPI_BACKUP
+  // Best-effort copy of the current app to external QSPI flash before we
+  // erase it. Never aborts the DFU on failure (e.g. missing/dead chip).
+  if ( is_ota() )
+  {
+    (void) qspi_backup_save_current_app();
+  }
+#endif
+
   mp_storage_handle_active = &m_storage_handle_app;
 
   // Doing a SoftDevice update thus current application must be cleared to ensure enough space

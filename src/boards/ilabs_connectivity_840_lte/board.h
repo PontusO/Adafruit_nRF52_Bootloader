@@ -71,4 +71,15 @@
 #define UF2_BOARD_ID          "nRF52840-Connectivity-840/LTE"
 #define UF2_INDEX_URL         "https://www.ilabs.se"
 
+//--------------------------------------------------------------------+
+// External QSPI flash (Winbond W25Q64JV) for BLE DFU rollback backup
+//--------------------------------------------------------------------+
+#define HAVE_QSPI_BACKUP      1
+#define QSPI_PIN_CS           _PINNUM(0, 16)
+#define QSPI_PIN_SCK          _PINNUM(1, 8)
+#define QSPI_PIN_IO0          _PINNUM(0, 6)
+#define QSPI_PIN_IO1          _PINNUM(0, 8)
+#define QSPI_PIN_IO2          _PINNUM(1, 9)
+#define QSPI_PIN_IO3          _PINNUM(0, 11)
+
 #endif // _CONNECTIVITY_840_LTE_H

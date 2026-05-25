@@ -129,6 +129,22 @@ else
   $(error Sub Variant $(MCU_SUB_VARIANT) is unknown)
 endif
 
+# External QSPI app-backup feature (opt-in per board.mk)
+ifeq ($(HAVE_QSPI_BACKUP),1)
+  C_SRC  += $(NRFX_PATH)/drivers/src/nrfx_qspi.c
+  C_SRC  += src/qspi_flash.c
+  CFLAGS += -DHAVE_QSPI_BACKUP=1
+  ifneq ($(DEBUG),1)
+    # Release builds shift the bootloader region down by 16 KB to make room
+    # for the QSPI driver + backup code. Debug builds keep their existing
+    # 80 KB region (set near the bottom of this file).
+    CFLAGS += -DBOOTLOADER_REGION_START=0x000F0000
+    ifeq ($(MCU_SUB_VARIANT),nrf52840)
+      LD_FILE = linker/nrf52840_qspi.ld
+    endif
+  endif
+endif
+
 #------------------------------------------------------------------------------
 # SOURCE FILES
 #------------------------------------------------------------------------------

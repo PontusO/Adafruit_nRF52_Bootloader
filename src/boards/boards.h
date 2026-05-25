@@ -69,6 +69,11 @@
 #define ENABLE_DCDC_1 0
 #endif
 
+// External QSPI app-backup feature (boards opt in via their board.h + board.mk)
+#ifndef HAVE_QSPI_BACKUP
+#define HAVE_QSPI_BACKUP 0
+#endif
+
 // Helper function
 #define memclr(buffer, size)                memset(buffer, 0, size)
 #define varclr(_var)                        memclr(_var, sizeof(*(_var)))

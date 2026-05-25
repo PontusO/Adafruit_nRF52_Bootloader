@@ -49,6 +49,10 @@
 #include "bootloader.h"
 #include "bootloader_util.h"
 
+#if HAVE_QSPI_BACKUP
+#include "qspi_flash.h"
+#endif
+
 #include "nrf.h"
 #include "nrf_soc.h"
 #include "nrf_nvic.h"
@@ -190,6 +194,19 @@ int main(void) {
 
   // Reset peripherals
   board_teardown();
+
+#if HAVE_QSPI_BACKUP
+  // If the internal app is invalid (failed/interrupted DFU), attempt to
+  // restore the previous app from the QSPI backup. Silent no-op if no usable
+  // backup exists or the QSPI chip is unresponsive.
+  if ( !bootloader_app_is_valid() )
+  {
+    if ( qspi_backup_check_and_restore() )
+    {
+      dbg_printf("Restored app from QSPI backup\r\n");
+    }
+  }
+#endif
 
   /* Jump to application if valid
    * "Master Boot Record and SoftDevice initializaton procedure"
