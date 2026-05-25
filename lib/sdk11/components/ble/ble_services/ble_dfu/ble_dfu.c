@@ -16,8 +16,13 @@
 #include "ble_srv_common.h"
 #include <stddef.h>
 #include "sdk_common.h"
+#include "ble_dfu_config.h"
 
-#define MAX_DFU_PKT_LEN         20                                              /**< Maximum length (in bytes) of the DFU Packet characteristic. */
+// Maximum length (in bytes) of the DFU Packet characteristic. Derived
+// from BLEGATT_ATT_MTU_MAX (shared with src/main.c and dfu_transport_ble.c)
+// so that a single config change in ble_dfu_config.h lifts both the
+// negotiated MTU and the characteristic write ceiling together.
+#define MAX_DFU_PKT_LEN         BLE_DFU_ATT_PAYLOAD_MAX
 #define PKT_START_DFU_PARAM_LEN 2                                               /**< Length (in bytes) of the parameters for Packet Start DFU Request. */
 #define PKT_INIT_DFU_PARAM_LEN  2                                               /**< Length (in bytes) of the parameters for Packet Init DFU Request. */
 #define PKT_RCPT_NOTIF_REQ_LEN  3                                               /**< Length (in bytes) of the Packet Receipt Notification Request. */
@@ -186,7 +191,7 @@ static uint32_t dfu_ctrl_pt_add(ble_dfu_t * const p_dfu)
     attr_char_value.p_attr_md = &attr_md;
     attr_char_value.init_len  = 0;
     attr_char_value.init_offs = 0;
-    attr_char_value.max_len   = BLE_GATT_ATT_MTU_DEFAULT;
+    attr_char_value.max_len   = BLE_DFU_ATT_PAYLOAD_MAX;
     attr_char_value.p_value   = NULL;
 
     return sd_ble_gatts_characteristic_add(p_dfu->service_handle,

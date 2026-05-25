@@ -78,7 +78,14 @@ static __INLINE uint32_t pstorage_flash_page_end()
 #define PSTORAGE_SWAP_ADDR          PSTORAGE_DATA_END_ADDR
 
 #define PSTORAGE_MAX_BLOCK_SIZE     PSTORAGE_FLASH_PAGE_SIZE                                    /**< Maximum size of block that can be registered with the module. Should be configured based on system requirements. And should be greater than or equal to the minimum size. */
-#define PSTORAGE_CMD_QUEUE_SIZE     10                                                          /**< Maximum number of flash access commands that can be maintained by the module for all applications. Configurable. */
+// Raised from the SDK default of 10. pstorage_store returns
+// NRF_ERROR_NO_MEM (which dfu_transport_ble.c surfaces to the host as
+// op=0x03 / status=0x06) once this queue is full. With BLE DFU at
+// MTU 247 + DLE 251 + 2M PHY the host can land 12+ writes (one
+// PRN_INTERVAL burst) inside one connection event, so a depth of 10
+// gets exhausted mid-burst. 32 gives ample headroom and costs only
+// a few hundred bytes of RAM.
+#define PSTORAGE_CMD_QUEUE_SIZE     32                                                          /**< Maximum number of flash access commands that can be maintained by the module for all applications. Configurable. */
 
 /**@breif Define this flag in case Raw access to persistent memory is to be enabled. Raw mode
  * unlike the data mode is for uses other than storing data from various mode. This mode is

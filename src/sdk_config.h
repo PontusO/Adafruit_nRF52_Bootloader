@@ -65,8 +65,31 @@
 //==========================================================
 #define HCI_MEM_POOL_ENABLED               1
 #define HCI_TX_BUF_SIZE                    600 // not used
+// HCI_RX_BUF_SIZE is SHARED between two consumers:
+//   1. BLE DFU (dfu_transport_ble.c) requests buffers sized to the
+//      actual incoming GATT write payload (<= MTU - 3 = 244 B at MTU 247).
+//   2. Serial DFU via hci_transport.c, which hardcodes the *full*
+//      HCI_RX_BUF_SIZE as the request length (see hci_transport.c
+//      lines ~286/538/634). SLIP-decoded serial DFU data packets can
+//      be ~512 B; the buffer must accommodate the worst case.
+// Keep 600 so the serial transport has the headroom it needs -- the
+// BLE side just doesn't fill it. Shrinking this to 256 looked like
+// "same total RAM" optimization on paper but broke serial DFU.
+//
+// HCI_RX_BUF_QUEUE_SIZE: pool depth (must be a power of 2). Sized for
+// the worst-case fill/drain ratio of BLE DFU at full speed:
+//   - At MTU 247 + DLE 251 + 2M PHY, inter-packet gap is ~250 us.
+//   - Flash write of one 244-byte chunk takes ~2.5 ms (61 words at
+//     ~41 us/word) -- a 10:1 fill/drain ratio.
+//   - With host PRN_INTERVAL=12, a 16-deep queue leaves only ~6 slots
+//     of margin and overruns intermittently. 32 gives ~20 slots of
+//     margin, which holds even when Android piles up a burst inside
+//     a single CEE-extended connection event.
+// On overrun the symptom is hci_mem_pool_rx_produce -> NRF_ERROR_NO_MEM,
+// translated by nrf_err_code_translate to OPER_FAILED (0x06) and
+// reported to the host as op=0x03 status=0x06.
 #define HCI_RX_BUF_SIZE                    600
-#define HCI_RX_BUF_QUEUE_SIZE              8   // must be power of 2
+#define HCI_RX_BUF_QUEUE_SIZE              32  // must be power of 2
 
 //==========================================================
 // <e> UART_ENABLED - nrf_drv_uart - UART/UARTE peripheral driver

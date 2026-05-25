@@ -60,6 +60,7 @@ bin/
 *.emSession
 *.jlink
 .idea/
+.arduino-cli/
 
 TAGS
 

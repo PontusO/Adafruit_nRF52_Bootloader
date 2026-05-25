@@ -124,9 +124,9 @@ extern void tusb_hal_nrf_power_event(uint32_t event);
 // DFU_DBL_RESET magic is used to determined which mode is entered
 #define APP_ASKS_FOR_SINGLE_TAP_RESET() (*((uint32_t*)(DFU_BANK_0_REGION_START + 0x200)) == 0x87eeb07c)
 
-// These value must be the same with one in dfu_transport_ble.c
-#define BLEGAP_EVENT_LENGTH             6
-#define BLEGATT_ATT_MTU_MAX             23
+// BLEGATT_ATT_MTU_MAX and BLEGAP_EVENT_LENGTH are defined in
+// ble_dfu_config.h, shared with dfu_transport_ble.c.
+#include "ble_dfu_config.h"
 enum {
   BLE_CONN_CFG_HIGH_BANDWIDTH = 1
 };
@@ -371,14 +371,31 @@ static uint32_t ble_stack_init(void) {
 
   // Enable BLE stack.
   // Note: Interrupt state (enabled, forwarding) is not work properly if not enable ble
-  sd_ble_enable(&ram_start);
+  // ram_start is in/out: on NRF_ERROR_NO_MEM the SD writes back the minimum
+  // required base. Log both values so a too-small RAM reservation (after
+  // an MTU / conn-cfg bump, etc.) is visible in the boot trace instead of
+  // becoming a silent stale-config bug.
+  uint32_t ram_start_linker = ram_start;
+  uint32_t ble_enable_err   = sd_ble_enable(&ram_start);
+  dbg_printf("sd_ble_enable: app_ram_base linker=0x%08lX sd_min=0x%08lX err=%lu\r\n",
+             (unsigned long) ram_start_linker,
+             (unsigned long) ram_start,
+             (unsigned long) ble_enable_err);
+  if (ram_start > ram_start_linker) {
+    dbg_printf("!! SoftDevice RAM short by %lu bytes -- raise linker RAM_START\r\n",
+               (unsigned long) (ram_start - ram_start_linker));
+  }
 
-#if 0
+  // Enable Connection Event Extension. Lets the SoftDevice extend a
+  // connection event past BLEGAP_EVENT_LENGTH if the next event isn't
+  // due yet -- a meaningful win during DFU because the link is
+  // otherwise idle. (Note: despite the original comment on this block,
+  // this is NOT Data Length Extension. DLE is already handled in
+  // dfu_transport_ble.c via BLE_GAP_EVT_DATA_LENGTH_UPDATE_REQUEST.)
   ble_opt_t  opt;
   varclr(&opt);
-  opt.common_opt.conn_evt_ext.enable = 1; // enable Data Length Extension
+  opt.common_opt.conn_evt_ext.enable = 1;
   sd_ble_opt_set(BLE_COMMON_OPT_CONN_EVT_EXT, &opt);
-#endif
 
   return NRF_SUCCESS;
 }

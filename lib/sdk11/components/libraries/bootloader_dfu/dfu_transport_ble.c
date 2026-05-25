@@ -35,9 +35,9 @@
 #include "nrf_delay.h"
 #include "sdk_common.h"
 
-
-#define BLEGAP_EVENT_LENGTH             6
-#define BLEGATT_ATT_MTU_MAX             23
+// BLEGATT_ATT_MTU_MAX and BLEGAP_EVENT_LENGTH are defined in
+// ble_dfu_config.h, shared with src/main.c.
+#include "ble_dfu_config.h"
 enum { BLE_CONN_CFG_HIGH_BANDWIDTH = 1 };
 
 #define DFU_REV_MAJOR                        0x00                                                    /** DFU Major revision number to be exposed. */
@@ -239,6 +239,22 @@ static void dfu_cb_handler(uint32_t packet, uint32_t result, uint8_t * p_data)
                 err_code = hci_mem_pool_rx_consume(p_data);
                 APP_ERROR_CHECK(err_code);
 
+                // Release-based PRN: now that the flash write has actually
+                // completed and the buffer is back in the pool, advance the
+                // PRN counter. The host's PRN_INTERVAL becomes a real flow
+                // control limit (max in-flight buffers) instead of just a
+                // pacing hint. See app_data_process() for the rationale.
+                if (m_pkt_rcpt_notif_enabled)
+                {
+                    m_pkt_notif_target_cnt--;
+                    if (m_pkt_notif_target_cnt == 0)
+                    {
+                        uint32_t prn_err = ble_dfu_pkts_rcpt_notify(&m_dfu, m_num_of_firmware_bytes_rcvd);
+                        APP_ERROR_CHECK(prn_err);
+                        m_pkt_notif_target_cnt = m_pkt_notif_target;
+                    }
+                }
+
                 // If the callback matches final data packet received then the peer is notified.
                 if (mp_final_packet == p_data)
                 {
@@ -282,6 +298,10 @@ static void dfu_error_notify(ble_dfu_t * p_dfu, uint32_t err_code)
     ble_dfu_resp_val_t resp_val;
 
     resp_val = nrf_err_code_translate(err_code, BLE_DFU_RECEIVE_APP_PROCEDURE);
+    dbg_printf("dfu_error_notify: err=%lu resp=%u (recv_bytes=%lu)\r\n",
+               (unsigned long) err_code,
+               (unsigned) resp_val,
+               (unsigned long) m_num_of_firmware_bytes_rcvd);
 
     err_code = ble_dfu_response_send(p_dfu, BLE_DFU_RECEIVE_APP_PROCEDURE, resp_val);
     APP_ERROR_CHECK(err_code);
@@ -454,25 +474,16 @@ static void app_data_process(ble_dfu_t * p_dfu, ble_dfu_evt_t * p_evt)
     }
     else if (err_code == NRF_ERROR_INVALID_LENGTH)
     {
-        // Firmware data packet was handled successfully. And more firmware data is expected.
+        // Firmware data packet was handled successfully. More firmware data is expected.
+        // m_num_of_firmware_bytes_rcvd tracks bytes accepted into pstorage; the actual
+        // PRN counter decrement and ble_dfu_pkts_rcpt_notify() call now lives in
+        // dfu_cb_handler (DATA_PACKET case) so that PRN fires only after the flash
+        // write completes and the buffer is released back to hci_mem_pool. With BLE
+        // delivery at ~250 us/packet (MTU 247 + DLE 251 + 2M PHY) but flash drain
+        // at ~2.5 ms/packet, receive-based PRN provides pacing but not real
+        // backpressure -- the pool runs dry mid-burst. Release-based PRN matches
+        // the host's send rate to actual drain rate.
         m_num_of_firmware_bytes_rcvd += p_evt->evt.ble_dfu_pkt_write.len;
-
-        // Check if a packet receipt notification is needed to be sent.
-        if (m_pkt_rcpt_notif_enabled)
-        {
-            // Decrement the counter for the number firmware packets needed for sending the
-            // next packet receipt notification.
-            m_pkt_notif_target_cnt--;
-
-            if (m_pkt_notif_target_cnt == 0)
-            {
-                err_code = ble_dfu_pkts_rcpt_notify(p_dfu, m_num_of_firmware_bytes_rcvd);
-                APP_ERROR_CHECK(err_code);
-
-                // Reset the counter for the number of firmware packets.
-                m_pkt_notif_target_cnt = m_pkt_notif_target;
-            }
-        }
     }
     else
     {
@@ -599,11 +610,15 @@ static void on_dfu_evt(ble_dfu_t * p_dfu, ble_dfu_evt_t * p_evt)
             m_pkt_rcpt_notif_enabled = true;
             m_pkt_notif_target       = p_evt->evt.pkt_rcpt_notif_req.num_of_pkts;
             m_pkt_notif_target_cnt   = p_evt->evt.pkt_rcpt_notif_req.num_of_pkts;
+            dbg_printf("PRN enabled: every %u packets (queue=%u)\r\n",
+                       (unsigned) m_pkt_notif_target,
+                       (unsigned) HCI_RX_BUF_QUEUE_SIZE);
             break;
 
         case BLE_DFU_PKT_RCPT_NOTIF_DISABLED:
             m_pkt_rcpt_notif_enabled = false;
             m_pkt_notif_target       = 0;
+            dbg_printf("PRN disabled\r\n");
             break;
 
        case BLE_DFU_BYTES_RECEIVED_SEND:
@@ -746,9 +761,23 @@ static void on_ble_evt(ble_evt_t * p_ble_evt)
     switch (p_ble_evt->header.evt_id)
     {
         case BLE_GAP_EVT_CONNECTED:
+        {
             m_conn_handle    = p_ble_evt->evt.gap_evt.conn_handle;
             m_is_advertising = false;
-            break;
+            dbg_printf("BLE connected, handle=0x%04X\r\n", (unsigned) m_conn_handle);
+
+            // Proactively initiate the LL Data Length Update procedure.
+            // Peripherals are allowed to start DLE (unlike the MTU
+            // exchange, which is centrals-only), and some Android
+            // stacks never request it on their own even after a
+            // successful MTU upgrade. Passing NULL/NULL lets the
+            // SoftDevice ask for the maximum supported octets/time.
+            // The effective negotiated values land in the
+            // BLE_GAP_EVT_DATA_LENGTH_UPDATE log line above.
+            uint32_t dle_err = sd_ble_gap_data_length_update(m_conn_handle, NULL, NULL);
+            dbg_printf("DLE init from peripheral: ret=%lu\r\n", (unsigned long) dle_err);
+        }
+        break;
 
         case BLE_GAP_EVT_DISCONNECTED:
             {
@@ -887,9 +916,26 @@ static void on_ble_evt(ble_evt_t * p_ble_evt)
             break;
 
         case BLE_GAP_EVT_DATA_LENGTH_UPDATE_REQUEST:
-          // Let Softdevice decide the data length
-          // ble_gap_data_length_params_t* param = &evt->evt.gap_evt.params.data_length_update_request.peer_params
+        {
+          // Let the SoftDevice negotiate the maximum supported data length.
+          ble_gap_data_length_params_t const * peer =
+              &p_ble_evt->evt.gap_evt.params.data_length_update_request.peer_params;
+          dbg_printf("DLE request: peer max_tx=%u/max_rx=%u (%u/%u us)\r\n",
+                     (unsigned) peer->max_tx_octets, (unsigned) peer->max_rx_octets,
+                     (unsigned) peer->max_tx_time_us, (unsigned) peer->max_rx_time_us);
           APP_ERROR_CHECK( sd_ble_gap_data_length_update(m_conn_handle, NULL, NULL) );
+        }
+        break;
+
+        case BLE_GAP_EVT_DATA_LENGTH_UPDATE:
+        {
+          // Fired after the procedure completes with the effective params.
+          ble_gap_data_length_params_t const * eff =
+              &p_ble_evt->evt.gap_evt.params.data_length_update.effective_params;
+          dbg_printf("DLE effective: tx=%u/rx=%u octets (%u/%u us)\r\n",
+                     (unsigned) eff->max_tx_octets, (unsigned) eff->max_rx_octets,
+                     (unsigned) eff->max_tx_time_us, (unsigned) eff->max_rx_time_us);
+        }
         break;
 
         case BLE_GAP_EVT_PHY_UPDATE_REQUEST:
@@ -902,8 +948,13 @@ static void on_ble_evt(ble_evt_t * p_ble_evt)
 
         case BLE_GATTS_EVT_EXCHANGE_MTU_REQUEST:
         {
-          uint16_t att_mtu = MIN(p_ble_evt->evt.gatts_evt.params.exchange_mtu_request.client_rx_mtu, BLEGATT_ATT_MTU_MAX);
+          uint16_t client_mtu = p_ble_evt->evt.gatts_evt.params.exchange_mtu_request.client_rx_mtu;
+          uint16_t att_mtu    = MIN(client_mtu, BLEGATT_ATT_MTU_MAX);
           PRINTF("GAP ATT MTU is changed to %d\r\n", att_mtu);
+          dbg_printf("MTU exchange: client=%u our_max=%u -> negotiated=%u\r\n",
+                     (unsigned) client_mtu,
+                     (unsigned) BLEGATT_ATT_MTU_MAX,
+                     (unsigned) att_mtu);
           APP_ERROR_CHECK( sd_ble_gatts_exchange_mtu_reply(m_conn_handle, att_mtu) );
         }
         break;
