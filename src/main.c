@@ -50,6 +50,7 @@
 #include "bootloader_util.h"
 
 #if HAVE_QSPI_BACKUP
+#include "bootloader_settings.h"
 #include "qspi_flash.h"
 #endif
 
@@ -189,11 +190,22 @@ int main(void) {
   }
 
 #if HAVE_QSPI_BACKUP
-  // If the internal app is invalid (failed/interrupted DFU), attempt to
-  // restore the previous app from the QSPI backup before check_dfu_mode()
-  // sees the invalid app and forces recovery-DFU entry. Silent no-op when
-  // no usable backup exists or the QSPI chip is unresponsive.
-  if ( !bootloader_app_is_valid() )
+  // Restore from QSPI backup only when the bootloader settings page records
+  // a prior, now-interrupted DFU. A blank settings page (bank_0 == 0xFFFF)
+  // means no DFU has ever been completed on this unit -- typically a virgin
+  // SWD-flashed device -- and in that case we must NOT touch internal flash:
+  // any stale content in the W25Q (factory test, recycled chip, prior
+  // project) that happens to satisfy magic+sentinel+version+CRC would
+  // otherwise overwrite the freshly SWD-flashed sketch and write
+  // BANK_VALID_APP into settings, after which check_dfu_mode() sees a valid
+  // app, skips DFU entry, and jumps to the now-clobbered image. Symptom is
+  // "device can no longer enter boot mode on a virgin unit".
+  bootloader_settings_t const *p_settings;
+  bootloader_util_settings_get(&p_settings);
+  bool const dfu_interrupted = (p_settings->bank_0 != 0xFFFF) &&
+                               (p_settings->bank_0 != BANK_VALID_APP);
+
+  if ( dfu_interrupted && !bootloader_app_is_valid() )
   {
     if ( qspi_backup_check_and_restore() )
     {
