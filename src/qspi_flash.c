@@ -24,6 +24,35 @@
 #include "bootloader_settings.h"
 #include "crc16.h"
 
+/* Lockstep contract with the iLabs nRF52 Arduino BSP.
+ *
+ * The BSP's InternalFileSystem places its LittleFS partition immediately below
+ * the bootloader, sized to use the full DFU_APP_DATA_RESERVED region, with the
+ * partition END equal to BOOTLOADER_REGION_START. Concretely it expects:
+ *
+ *   LFS_FLASH_ADDR        == 0xE6000
+ *   LFS_FLASH_TOTAL_SIZE  == 40 KB  (10 pages)
+ *   LFS partition end     == 0xF0000   (== BOOTLOADER_REGION_START)
+ *
+ * If BOOTLOADER_REGION_START or DFU_APP_DATA_RESERVED ever drift from these
+ * values without a coordinated BSP update, the first LittleFS write from the
+ * application will erase the bootloader's reset vector and brick the unit
+ * (recoverable only via SWD). Catch the drift at build time.
+ *
+ * The mirror of this check lives in:
+ *   <BSP>/libraries/InternalFileSytem/src/InternalFileSystem.cpp
+ * under the ARDUINO_CONNECTIVITY_840 / ARDUINO_CHALLENGER_840_BLE conditional.
+ * Update BOTH sides in lockstep. */
+#if defined(NRF52840_XXAA)
+_Static_assert(BOOTLOADER_REGION_START == 0x000F0000u,
+               "iLabs BSP expects QSPI-variant bootloader at 0x000F0000. "
+               "If you shift BOOTLOADER_REGION_START, also update "
+               "LFS_FLASH_ADDR in the BSP's InternalFileSystem.cpp.");
+_Static_assert(DFU_APP_DATA_RESERVED == 10u * 4096u,
+               "iLabs BSP allocates 40 KB to LittleFS at 0xE6000-0xF0000. "
+               "DFU_APP_DATA_RESERVED must equal 40 KB (10 pages).");
+#endif
+
 #define QSPI_SECTOR_SIZE   4096u
 #define QSPI_PROG_CHUNK    4096u   /* staging buffer / program granularity */
 
