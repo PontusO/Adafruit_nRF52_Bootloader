@@ -793,16 +793,23 @@ static void on_ble_evt(ble_evt_t * p_ble_evt)
                 APP_ERROR_CHECK(err_code);
 
             }
+            m_conn_handle = BLE_CONN_HANDLE_INVALID;
+
             if (!m_tear_down_in_progress)
             {
-                // The Disconnected event is because of an external event. (Link loss or
-                // disconnect triggered by the DFU Controller before the firmware update was
-                // complete).
-                // Restart advertising so that the DFU Controller can reconnect if possible.
-                advertising_start();
+                // The Disconnected event is an external failure: link loss, or the
+                // DFU controller dropping the link before the update completed. A
+                // reconnect is unlikely, and waiting for one hangs the bootloader
+                // forever -- once the transfer has started there is no DFU timeout,
+                // and wait_for_events() even feeds the watchdog, so nothing recovers
+                // it. Treat the failure as final: abort so wait_for_events() returns
+                // and main() resets. The boot path then recovers automatically -- if
+                // the app was erased mid-transfer the FOTA backup is restored,
+                // otherwise the still-valid app simply boots. (conn handle is cleared
+                // above so dfu_transport_ble_close() just stops advertising.)
+                dfu_update_status_t update_status = { .status_code = DFU_TIMEOUT };
+                bootloader_dfu_update_process(update_status);
             }
-
-            m_conn_handle = BLE_CONN_HANDLE_INVALID;
 
             break;
 

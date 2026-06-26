@@ -145,6 +145,23 @@ ifeq ($(HAVE_QSPI_BACKUP),1)
   endif
 endif
 
+# iLabs FOTA receive path: SHA-256 (+ µECC in phase 2) slot verification,
+# double-buffered settings block in QSPI, backup+swap state machine, and
+# boot-count watchdog. Opt-in per board.mk. The slots and settings block live
+# in QSPI flash, so the QSPI driver from HAVE_QSPI_BACKUP is required.
+# See doc/nrf52-fota-architecture.md and src/ilabs_fota_slot.h.
+ifeq ($(HAVE_FOTA),1)
+  ifneq ($(HAVE_QSPI_BACKUP),1)
+    $(error HAVE_FOTA=1 needs the QSPI driver - set HAVE_QSPI_BACKUP=1 in board.mk)
+  endif
+  C_SRC  += src/sha256.c
+  C_SRC  += src/crc32.c
+  C_SRC  += src/ilabs_fota_settings.c
+  C_SRC  += src/ilabs_fota_verify.c
+  C_SRC  += src/ilabs_fota_apply.c
+  CFLAGS += -DHAVE_FOTA=1
+endif
+
 #------------------------------------------------------------------------------
 # SOURCE FILES
 #------------------------------------------------------------------------------

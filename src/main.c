@@ -54,6 +54,10 @@
 #include "qspi_flash.h"
 #endif
 
+#if HAVE_FOTA
+#include "ilabs_fota_apply.h"
+#endif
+
 #include "nrf.h"
 #include "nrf_soc.h"
 #include "nrf_nvic.h"
@@ -189,17 +193,32 @@ int main(void) {
     led_state(STATE_WRITING_FINISHED);
   }
 
-#if HAVE_QSPI_BACKUP
-  // Restore from QSPI backup only when the bootloader settings page records
-  // a prior, now-interrupted DFU. A blank settings page (bank_0 == 0xFFFF)
-  // means no DFU has ever been completed on this unit -- typically a virgin
-  // SWD-flashed device -- and in that case we must NOT touch internal flash:
-  // any stale content in the W25Q (factory test, recycled chip, prior
-  // project) that happens to satisfy magic+sentinel+version+CRC would
-  // otherwise overwrite the freshly SWD-flashed sketch and write
-  // BANK_VALID_APP into settings, after which check_dfu_mode() sees a valid
-  // app, skips DFU entry, and jumps to the now-clobbered image. Symptom is
-  // "device can no longer enter boot mode on a virgin unit".
+#if HAVE_FOTA
+  // iLabs LTE FOTA: if the app set UPDATE_PENDING in the QSPI settings
+  // block before resetting, run verify -> backup -> copy -> verify-in-place
+  // -> commit. No-op return when no update is pending. Must run BEFORE the
+  // existing HAVE_QSPI_BACKUP restore path: on success this updates the
+  // Nordic bootloader_settings page so dfu_interrupted (below) is false
+  // and the BAKP restore path falls through.
+  {
+    uint8_t fota_rc = ilabs_fota_check_and_apply();
+    if (fota_rc != ILABS_FOTA_STATUS_OK)
+    {
+      dbg_printf("FOTA apply rc=%u\r\n", (unsigned)fota_rc);
+    }
+  }
+#endif
+
+#if HAVE_FOTA
+  // Restore from the shared FOTA backup slot only when the bootloader
+  // settings page records a prior, now-interrupted DFU. A blank settings
+  // page (bank_0 == 0xFFFF) means no DFU has ever been completed on this
+  // unit -- typically a virgin SWD-flashed device -- and in that case we
+  // must NOT touch internal flash: ilabs_fota_backup_restore() validates
+  // the ISLO header (magic + device_type + CRC-16) AND the full-payload
+  // SHA-256 before erasing anything, so stale QSPI content can't pass --
+  // but gating on dfu_interrupted is the belt-and-braces that also avoids
+  // spinning up QSPI on every clean boot.
   bootloader_settings_t const *p_settings;
   bootloader_util_settings_get(&p_settings);
   bool const dfu_interrupted = (p_settings->bank_0 != 0xFFFF) &&
@@ -207,9 +226,9 @@ int main(void) {
 
   if ( dfu_interrupted && !bootloader_app_is_valid() )
   {
-    if ( qspi_backup_check_and_restore() )
+    if ( ilabs_fota_backup_restore() )
     {
-      dbg_printf("Restored app from QSPI backup\r\n");
+      dbg_printf("Restored app from shared FOTA backup\r\n");
     }
   }
 #endif

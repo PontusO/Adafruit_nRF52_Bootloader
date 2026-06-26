@@ -32,10 +32,6 @@
 
 #include "boards.h"
 
-#if HAVE_QSPI_BACKUP
-#include "qspi_flash.h"
-#endif
-
 #ifdef NRF_USBD
 #include "tusb.h"
 #endif
@@ -79,14 +75,11 @@ static void pstorage_callback_handler(pstorage_handle_t * p_handle,
         m_update_status = BOOTLOADER_COMPLETE;
         dbg_printf("settings_cb: -> BOOTLOADER_COMPLETE\r\n");
 
-#if HAVE_QSPI_BACKUP
-        // The new app is durably committed in the settings page. Safe to drop
-        // the previous-app backup. Scoped to BLE DFU only.
-        if ( is_ota() )
-        {
-            qspi_backup_invalidate();
-        }
-#endif
+        // Note: the shared FOTA backup slot is intentionally NOT invalidated
+        // after a BLE DFU. It persists as the "last-good-app" rollback image;
+        // the restore path in main.c is gated on an interrupted DFU + invalid
+        // app, so a kept backup is never wrongly restored, and the next
+        // update (BLE or LTE) overwrites it before committing.
     }
 
     APP_ERROR_CHECK(result);

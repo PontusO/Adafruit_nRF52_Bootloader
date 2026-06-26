@@ -1,8 +1,10 @@
 /*
- * QSPI external-flash app backup for BLE DFU rollback.
+ * Low-level QSPI external-flash driver.
  *
- * Implements the public API in qspi_flash.h. Compiled only when
- * HAVE_QSPI_BACKUP=1 (Makefile gates the C_SRC entry).
+ * Implements the public API in qspi_flash.h (init/deinit/read/program/
+ * erase). Compiled when HAVE_QSPI_BACKUP=1 (Makefile gates the C_SRC
+ * entry); the FOTA apply + verify code depends on this driver. The
+ * high-level app-backup operations now live in ilabs_fota_apply.c.
  *
  * Target part: Winbond W25Q64JV (JEDEC EF 40 17). The QE bit in
  * Status Register-2 must be set before any quad I/O — see qspi_open().
@@ -16,13 +18,9 @@
 #include "boards.h"
 
 #include "nrfx_qspi.h"
-#include "nrfx_nvmc.h"
 #include "nrf_wdt.h"
 
 #include "dfu_types.h"
-#include "bootloader_types.h"
-#include "bootloader_settings.h"
-#include "crc16.h"
 
 /* Lockstep contract with the iLabs nRF52 Arduino BSP.
  *
@@ -54,6 +52,7 @@ _Static_assert(DFU_APP_DATA_RESERVED == 10u * 4096u,
 #endif
 
 #define QSPI_SECTOR_SIZE   4096u
+#define QSPI_BLOCK_SIZE    0x10000u /* 64 KB block-erase granularity */
 #define QSPI_PROG_CHUNK    4096u   /* staging buffer / program granularity */
 
 #define W25Q_JEDEC_BYTE0   0xEFu   /* Winbond manufacturer ID */
@@ -65,11 +64,8 @@ _Static_assert(DFU_APP_DATA_RESERVED == 10u * 4096u,
 #define W25Q_CMD_READ_SR2         0x35u
 #define W25Q_CMD_WRITE_SR2        0x31u
 #define W25Q_CMD_WRITE_ENABLE_VOL 0x50u
+#define W25Q_CMD_RELEASE_DPD      0xABu   /* Release from Deep Power-Down */
 #define W25Q_SR2_QE_BIT           0x02u
-
-/* RAM staging buffer for flash <-> QSPI copies. Must be 32-bit aligned and
- * placed in Data RAM (nrfx_qspi DMA constraint). */
-static uint8_t s_buf[QSPI_PROG_CHUNK] __attribute__((aligned(4)));
 
 static bool s_qspi_active = false;
 
@@ -118,6 +114,17 @@ bool qspi_flash_init(void)
     {
         return false;
     }
+
+    /* Release the W25Q from Deep Power-Down before the first opcode. The
+     * application parks the chip in DPD (0xB9) for its low-power steady
+     * state, and DPD persists across the MCU soft-reset that enters the
+     * bootloader -- without this wake the JEDEC read below comes back
+     * 0x000000 and init fails. In standby the chip ignores every opcode
+     * except 0xAB, and 0xAB is a no-op on an already-awake chip, so this is
+     * always safe. tRES1 (DPD->standby) is ~3 us; 50 us matches the margin
+     * the application-side FotaQspi driver uses. */
+    (void)cinstr_xfer(W25Q_CMD_RELEASE_DPD, NRF_QSPI_CINSTR_LEN_1B, NULL, NULL);
+    NRFX_DELAY_US(50);
 
     uint8_t jedec[3] = { 0 };
     if (!cinstr_xfer(W25Q_CMD_JEDEC_ID, NRF_QSPI_CINSTR_LEN_4B, NULL, jedec) ||
@@ -203,223 +210,38 @@ bool qspi_flash_erase_range(uint32_t addr, uint32_t len)
     if (!s_qspi_active) return false;
     /* Round up to next sector. addr expected to be sector-aligned. */
     uint32_t end = addr + ((len + QSPI_SECTOR_SIZE - 1) & ~(QSPI_SECTOR_SIZE - 1));
-    for (uint32_t a = addr; a < end; a += QSPI_SECTOR_SIZE)
+
+    /* Prefer 64 KB block erases over 4 KB sector erases wherever the address
+     * is block-aligned and a full block remains. A ~250 KB backup-save erase
+     * is ~4 block erases (~0.6 s) + a handful of sector erases instead of
+     * ~62 sector erases (up to ~25 s). This matters a lot: the erase runs
+     * synchronously in the bootloader during the BLE OTA prepare step, so a
+     * multi-second erase starves the in-progress DFU connection and the
+     * controller times out / the link drops. */
+    uint32_t a = addr;
+    while (a < end)
     {
-        if (!qspi_flash_erase_4k(a)) return false;
+        if ((a & (QSPI_BLOCK_SIZE - 1u)) == 0u && (end - a) >= QSPI_BLOCK_SIZE)
+        {
+            if (nrfx_qspi_erase(NRF_QSPI_ERASE_LEN_64KB, a) != NRFX_SUCCESS) return false;
+            a += QSPI_BLOCK_SIZE;
+        }
+        else
+        {
+            if (!qspi_flash_erase_4k(a)) return false;
+            a += QSPI_SECTOR_SIZE;
+        }
         feed_wdt();
     }
     return true;
 }
 
 /*--------------------------------------------------------------------------
- * High-level backup operations.
+ * The high-level app-backup operations (save / restore / invalidate) that
+ * used to live here have moved to ilabs_fota_apply.c, which writes the
+ * backup in ISLO format to the shared FOTA backup slot
+ * (ILABS_FOTA_BACKUP_SLOT_ADDR) instead of a separate region at QSPI 0x0.
+ * This file is now purely the low-level QSPI driver used by the FOTA apply
+ * + verify code (and is still gated by HAVE_QSPI_BACKUP in the Makefile,
+ * which now means "compile the QSPI driver").
  *------------------------------------------------------------------------*/
-
-static uint32_t round_up_4k(uint32_t v)
-{
-    return (v + QSPI_SECTOR_SIZE - 1) & ~(QSPI_SECTOR_SIZE - 1);
-}
-
-bool qspi_backup_save_current_app(void)
-{
-    bootloader_settings_t const *p_settings;
-    bootloader_util_settings_get(&p_settings);
-
-    if (p_settings->bank_0 != BANK_VALID_APP)
-    {
-        dbg_printf("qspi: backup skip — bank_0 not valid (0x%X)\r\n",
-                   p_settings->bank_0);
-        return false;
-    }
-    uint32_t app_size = p_settings->bank_0_size;
-    if (app_size == 0 || app_size > QSPI_BACKUP_IMAGE_MAX)
-    {
-        dbg_printf("qspi: backup skip — bad size %lu\r\n",
-                   (unsigned long)app_size);
-        return false;
-    }
-
-    dbg_printf("qspi: backup start, app_size=%lu\r\n", (unsigned long)app_size);
-
-    if (!qspi_flash_init())
-    {
-        dbg_printf("qspi: backup abort — init failed\r\n");
-        return false;
-    }
-
-    /* Erase header sector first — partial writes after this point are
-     * automatically invalidated by the missing magic on next boot. */
-    if (!qspi_flash_erase_range(QSPI_BACKUP_HEADER_ADDR,
-                                QSPI_BACKUP_IMAGE_ADDR + round_up_4k(app_size)))
-    {
-        dbg_printf("qspi: backup abort — erase failed\r\n");
-        qspi_flash_deinit();
-        return false;
-    }
-
-    uint16_t crc = 0;
-    bool first = true;
-    for (uint32_t off = 0; off < app_size; off += QSPI_PROG_CHUNK)
-    {
-        uint32_t chunk = (app_size - off >= QSPI_PROG_CHUNK)
-                            ? QSPI_PROG_CHUNK : (app_size - off);
-        /* Round chunk up to 4-byte multiple for QSPI write alignment.
-         * Trailing bytes beyond app_size will be 0xFF (erased state) — they
-         * are not included in the CRC. */
-        uint32_t wlen = (chunk + 3u) & ~3u;
-
-        memcpy(s_buf, (void const *)(DFU_BANK_0_REGION_START + off), chunk);
-        if (wlen > chunk) memset(s_buf + chunk, 0xFF, wlen - chunk);
-
-        if (!qspi_flash_program(QSPI_BACKUP_IMAGE_ADDR + off, s_buf, wlen))
-        {
-            dbg_printf("qspi: backup abort — program failed at off=%lu\r\n",
-                       (unsigned long)off);
-            qspi_flash_deinit();
-            return false;
-        }
-        crc = first ? crc16_compute(s_buf, chunk, NULL)
-                    : crc16_compute(s_buf, chunk, &crc);
-        first = false;
-        feed_wdt();
-    }
-
-    /* Build header. sizeof must be a multiple of 4 (QSPI alignment). */
-    qspi_backup_header_t hdr = { 0 };
-    hdr.magic    = QSPI_BACKUP_MAGIC;
-    hdr.version  = QSPI_BACKUP_VERSION;
-    hdr.app_size = app_size;
-    hdr.app_crc16    = crc;
-    hdr.header_crc16 = crc16_compute((uint8_t const *)&hdr,
-                                     offsetof(qspi_backup_header_t, header_crc16),
-                                     NULL);
-    hdr.sentinel = QSPI_BACKUP_SENTINEL;
-
-    /* Header struct is 20 B (multiple of 4). Stage it through the aligned
-     * static buffer to be doubly sure of DMA alignment. */
-    memcpy(s_buf, &hdr, sizeof(hdr));
-    bool ok = qspi_flash_program(QSPI_BACKUP_HEADER_ADDR, s_buf, sizeof(hdr));
-
-    dbg_printf("qspi: backup %s (size=%lu crc=0x%04X)\r\n",
-               ok ? "ok" : "header-write failed",
-               (unsigned long)app_size, crc);
-
-    qspi_flash_deinit();
-    return ok;
-}
-
-bool qspi_backup_check_and_restore(void)
-{
-    dbg_printf("qspi: restore check\r\n");
-    if (!qspi_flash_init()) return false;
-
-    qspi_backup_header_t hdr;
-    memset(&hdr, 0, sizeof hdr);
-    memcpy(s_buf, &hdr, sizeof hdr);
-    if (!qspi_flash_read(QSPI_BACKUP_HEADER_ADDR, s_buf, sizeof(hdr)))
-    {
-        dbg_printf("qspi: restore — header read failed\r\n");
-        qspi_flash_deinit();
-        return false;
-    }
-    memcpy(&hdr, s_buf, sizeof hdr);
-
-    uint16_t hdr_crc_expected = crc16_compute(
-        (uint8_t const *)&hdr,
-        offsetof(qspi_backup_header_t, header_crc16),
-        NULL);
-
-    if (hdr.magic    != QSPI_BACKUP_MAGIC    ||
-        hdr.sentinel != QSPI_BACKUP_SENTINEL ||
-        hdr.version  != QSPI_BACKUP_VERSION  ||
-        hdr.app_size == 0                    ||
-        hdr.app_size >  QSPI_BACKUP_IMAGE_MAX ||
-        hdr.header_crc16 != hdr_crc_expected)
-    {
-        dbg_printf("qspi: no valid backup (magic=0x%08lX size=%lu)\r\n",
-                   (unsigned long)hdr.magic, (unsigned long)hdr.app_size);
-        qspi_flash_deinit();
-        return false;
-    }
-    dbg_printf("qspi: backup found, size=%lu crc=0x%04X — restoring\r\n",
-               (unsigned long)hdr.app_size, (unsigned)hdr.app_crc16);
-
-    /* Stream-validate app CRC before we touch internal flash. */
-    uint16_t crc = 0;
-    bool first = true;
-    for (uint32_t off = 0; off < hdr.app_size; off += QSPI_PROG_CHUNK)
-    {
-        uint32_t chunk = (hdr.app_size - off >= QSPI_PROG_CHUNK)
-                            ? QSPI_PROG_CHUNK : (hdr.app_size - off);
-        uint32_t rlen = (chunk + 3u) & ~3u;
-        if (!qspi_flash_read(QSPI_BACKUP_IMAGE_ADDR + off, s_buf, rlen))
-        {
-            qspi_flash_deinit();
-            return false;
-        }
-        crc = first ? crc16_compute(s_buf, chunk, NULL)
-                    : crc16_compute(s_buf, chunk, &crc);
-        first = false;
-        feed_wdt();
-    }
-    if (crc != hdr.app_crc16)
-    {
-        dbg_printf("qspi: backup CRC mismatch (got 0x%04X want 0x%04X)\r\n",
-                   (unsigned)crc, (unsigned)hdr.app_crc16);
-        qspi_flash_deinit();
-        return false;
-    }
-
-    /* Erase internal app region. */
-    uint32_t page_count = (hdr.app_size + CODE_PAGE_SIZE - 1) / CODE_PAGE_SIZE;
-    for (uint32_t i = 0; i < page_count; i++)
-    {
-        nrfx_nvmc_page_erase(DFU_BANK_0_REGION_START + i * CODE_PAGE_SIZE);
-        feed_wdt();
-    }
-
-    /* Stream from QSPI -> internal flash. */
-    for (uint32_t off = 0; off < hdr.app_size; off += QSPI_PROG_CHUNK)
-    {
-        uint32_t chunk = (hdr.app_size - off >= QSPI_PROG_CHUNK)
-                            ? QSPI_PROG_CHUNK : (hdr.app_size - off);
-        uint32_t rlen = (chunk + 3u) & ~3u;
-        if (!qspi_flash_read(QSPI_BACKUP_IMAGE_ADDR + off, s_buf, rlen))
-        {
-            qspi_flash_deinit();
-            return false;
-        }
-        /* nrfx_nvmc_words_write takes word count; round up to whole words.
-         * The trailing 0xFF padding is harmless (flash is already 0xFF). */
-        nrfx_nvmc_words_write(DFU_BANK_0_REGION_START + off, s_buf, rlen / 4);
-        feed_wdt();
-    }
-
-    /* Write bootloader settings synchronously. SoftDevice isn't enabled yet
-     * at this stage in main.c — mirror the non-OTA branch of
-     * bootloader_settings_save() at bootloader.c:215-218. */
-    bootloader_settings_t s;
-    memset(&s, 0, sizeof s);
-    s.bank_0      = BANK_VALID_APP;
-    s.bank_0_crc  = hdr.app_crc16;
-    s.bank_0_size = hdr.app_size;
-
-    nrfx_nvmc_page_erase(BOOTLOADER_SETTINGS_ADDRESS);
-    nrfx_nvmc_words_write(BOOTLOADER_SETTINGS_ADDRESS, &s, sizeof(s) / 4);
-
-    dbg_printf("qspi: restore done\r\n");
-    qspi_flash_deinit();
-    return true;
-}
-
-void qspi_backup_invalidate(void)
-{
-    if (!qspi_flash_init())
-    {
-        dbg_printf("qspi: invalidate skipped — init failed\r\n");
-        return;
-    }
-    bool ok = qspi_flash_erase_4k(QSPI_BACKUP_HEADER_ADDR);
-    dbg_printf("qspi: backup invalidated (%s)\r\n", ok ? "ok" : "erase failed");
-    qspi_flash_deinit();
-}

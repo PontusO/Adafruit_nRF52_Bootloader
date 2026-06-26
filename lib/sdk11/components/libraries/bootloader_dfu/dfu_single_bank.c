@@ -27,8 +27,8 @@
 
 #include "boards.h"   // dbg_printf
 
-#if HAVE_QSPI_BACKUP
-#include "qspi_flash.h"
+#if HAVE_FOTA
+#include "ilabs_fota_apply.h"
 #endif
 
 static dfu_state_t                  m_dfu_state;                /**< Current DFU state. */
@@ -92,12 +92,14 @@ static void pstorage_callback_handler(pstorage_handle_t * p_handle,
  */
 static void dfu_prepare_func_app_erase(uint32_t image_size)
 {
-#if HAVE_QSPI_BACKUP
-  // Best-effort copy of the current app to external QSPI flash before we
-  // erase it. Never aborts the DFU on failure (e.g. missing/dead chip).
+#if HAVE_FOTA
+  // Best-effort copy of the current app to the shared FOTA backup slot
+  // (ISLO @ ILABS_FOTA_BACKUP_SLOT_ADDR) before we erase it. Never aborts
+  // the DFU on failure (e.g. missing/dead chip). Same backup the LTE FOTA
+  // rollback uses.
   if ( is_ota() )
   {
-    (void) qspi_backup_save_current_app();
+    (void) ilabs_fota_backup_save_current_app();
   }
 #endif
 
