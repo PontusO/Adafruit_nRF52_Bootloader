@@ -25,16 +25,15 @@ extern "C" {
 
 #define ILABS_FOTA_MAX_SWAP_RETRY     3u
 
-/* Boot-count watchdog (task #6): after a successful swap, the bootloader
- * sets BOOT_CONFIRM_REQUIRED and zeroes boot_attempt_count. Each subsequent
- * boot increments the counter; if it reaches ILABS_FOTA_MAX_BOOT_ATTEMPTS
- * without the app having cleared the flag, the bootloader restores the
- * backup slot and clears the flag.
- *
- * Threshold of 3 means: the new image gets 3 boot attempts to come up far
- * enough to call the "confirm-boot" API. Less is harsh on slow-booting
- * apps; more makes recovery from a truly-broken image slower. */
-#define ILABS_FOTA_MAX_BOOT_ATTEMPTS  3u
+/* The boot-count watchdog (BOOT_CONFIRM_REQUIRED / boot_attempt_count /
+ * auto-rollback) was REMOVED. Confirming boot health was an application-layer
+ * decision that doesn't belong in the app: it conflated "the firmware boots"
+ * with "the app reached the network," and rolled back perfectly good images.
+ * The bootloader now just verify -> backup -> install -> boot, with no
+ * auto-rollback. Recovery from a completed-but-bad image is a corrective FOTA
+ * or a UF2/SWD reflash. The BOOT_CONFIRM_REQUIRED flag bit + boot_attempt_count
+ * field remain in the settings struct as reserved (a dispatch-time cleanup
+ * clears any stale value an older bootloader left). */
 
 /*
  * Top-level FOTA dispatch.

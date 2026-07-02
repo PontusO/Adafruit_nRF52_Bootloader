@@ -210,21 +210,20 @@ int main(void) {
 #endif
 
 #if HAVE_FOTA
-  // Restore from the shared FOTA backup slot only when the bootloader
-  // settings page records a prior, now-interrupted DFU. A blank settings
-  // page (bank_0 == 0xFFFF) means no DFU has ever been completed on this
-  // unit -- typically a virgin SWD-flashed device -- and in that case we
-  // must NOT touch internal flash: ilabs_fota_backup_restore() validates
-  // the ISLO header (magic + device_type + CRC-16) AND the full-payload
-  // SHA-256 before erasing anything, so stale QSPI content can't pass --
-  // but gating on dfu_interrupted is the belt-and-braces that also avoids
-  // spinning up QSPI on every clean boot.
-  bootloader_settings_t const *p_settings;
-  bootloader_util_settings_get(&p_settings);
-  bool const dfu_interrupted = (p_settings->bank_0 != 0xFFFF) &&
-                               (p_settings->bank_0 != BANK_VALID_APP);
-
-  if ( dfu_interrupted && !bootloader_app_is_valid() )
+  // Restore from the shared FOTA backup slot whenever the internal app is
+  // invalid AND a good backup exists. "Invalid" covers an interrupted DFU,
+  // an interrupted/failed swap, or in-place flash corruption.
+  //
+  // ilabs_fota_backup_restore() validates the backup's ISLO header (magic +
+  // device_type + CRC-16) AND its full-payload SHA-256 BEFORE erasing any
+  // internal flash, so a missing / stale / corrupt backup simply no-ops and
+  // leaves the (invalid) app untouched. QSPI is only spun up on the
+  // invalid-app path, so clean boots stay cheap.
+  //
+  // Gated on app validity, NOT on a DFU-interrupted marker: a correctly
+  // flashed app -- FOTA swap, BLE DFU, or build_slot --flash (which syncs the
+  // Nordic bank_0_crc) -- is valid and never triggers a restore.
+  if ( !bootloader_app_is_valid() )
   {
     if ( ilabs_fota_backup_restore() )
     {

@@ -19,6 +19,7 @@
 
 #include "nrfx_qspi.h"
 #include "nrf_wdt.h"
+#include "nrf_gpio.h"
 
 #include "dfu_types.h"
 
@@ -102,12 +103,75 @@ static bool qspi_open(nrf_qspi_readoc_t readoc, nrf_qspi_writeoc_t writeoc)
     cfg.prot_if.writeoc = writeoc;
     cfg.phy_if.sck_freq = NRF_QSPI_FREQ_32MDIV4;  /* 8 MHz */
 
-    return nrfx_qspi_init(&cfg, NULL, NULL) == NRFX_SUCCESS;
+    nrfx_err_t rc = nrfx_qspi_init(&cfg, NULL, NULL);
+    if ( rc != NRFX_SUCCESS )
+    {
+        /* DIAGNOSTIC (Issue 3): nrfx_qspi_init fails after a software reset
+         * (RESETREAS=SREQ -- NVIC_SystemReset / pyOCD) but succeeds after a
+         * pin reset. The chip is fine (JEDEC reads on pin reset); the nRF QSPI
+         * peripheral is left in a bad state across SYSRESETREQ. Print the rc so
+         * a failing soft-reset boot localizes it before we apply the targeted
+         * fix: NRFX_ERROR_INVALID_STATE (0x0BAD0004) => peripheral left enabled
+         * -> fix is a defensive disable/uninit before init. */
+        dbg_printf("qspi: nrfx_qspi_init failed rc=0x%08lX\r\n",
+                   (unsigned long)rc);
+        return false;
+    }
+    return true;
+}
+
+/* Wake the external W25Q from Deep Power-Down by bit-banging the 0xAB
+ * (Release Power-Down) command on the QSPI pins as plain GPIO, BEFORE
+ * nrfx_qspi_init runs.
+ *
+ * The application parks the chip in DPD (0xB9) for its low-power steady state,
+ * and DPD persists across the MCU soft reset that enters the bootloader. In
+ * DPD the chip ignores every opcode except 0xAB. We cannot send 0xAB via the
+ * QSPI custom-instruction path because nrfx_qspi_init has to run first and it
+ * itself TIMES OUT (rc = NRFX_ERROR_TIMEOUT, 0x0BAD0007) when the chip is
+ * asleep -- its ACTIVATE never reaches EVENTS_READY. So drive the byte by
+ * hand: disable the QSPI peripheral (so it isn't holding the pins), then clock
+ * out 0xAB in SPI mode 0 (clock idle low, sample on rising edge), MSB first,
+ * on SCK/CS/IO0. After CS rises the chip leaves DPD (tRES1 ~3 us; 50 us
+ * margin). nrfx_qspi_init then re-assigns the pins to the peripheral. 0xAB is
+ * a no-op on an already-awake chip, so this is always safe (e.g. pin reset). */
+static void qspi_wake_from_dpd_gpio(void)
+{
+    /* Release the pins from the QSPI peripheral so GPIO writes reach them. */
+    nrf_qspi_disable(NRF_QSPI);
+
+    nrf_gpio_pin_set(QSPI_PIN_CS);          /* CS idle high */
+    nrf_gpio_cfg_output(QSPI_PIN_CS);
+    nrf_gpio_pin_clear(QSPI_PIN_SCK);       /* SCK idle low (mode 0) */
+    nrf_gpio_cfg_output(QSPI_PIN_SCK);
+    nrf_gpio_cfg_output(QSPI_PIN_IO0);      /* IO0 = MOSI in single-line mode */
+    NRFX_DELAY_US(2);
+
+    nrf_gpio_pin_clear(QSPI_PIN_CS);        /* select */
+    NRFX_DELAY_US(1);
+
+    for (int i = 7; i >= 0; i--)            /* shift out 0xAB, MSB first */
+    {
+        if ((0xABu >> i) & 1u) nrf_gpio_pin_set(QSPI_PIN_IO0);
+        else                   nrf_gpio_pin_clear(QSPI_PIN_IO0);
+        NRFX_DELAY_US(1);
+        nrf_gpio_pin_set(QSPI_PIN_SCK);     /* rising edge: chip samples IO0 */
+        NRFX_DELAY_US(1);
+        nrf_gpio_pin_clear(QSPI_PIN_SCK);   /* falling edge */
+    }
+
+    nrf_gpio_pin_set(QSPI_PIN_CS);          /* deselect: command takes effect */
+    NRFX_DELAY_US(50);                      /* tRES1 margin before re-init */
 }
 
 bool qspi_flash_init(void)
 {
     if (s_qspi_active) return true;
+
+    /* Wake the flash from Deep Power-Down via GPIO BEFORE nrfx_qspi_init --
+     * otherwise init times out (NRFX_ERROR_TIMEOUT) when the chip is asleep
+     * across a soft reset. See qspi_wake_from_dpd_gpio(). */
+    qspi_wake_from_dpd_gpio();
 
     /* Phase 1: single-line SPI for JEDEC + QE-bit setup. */
     if (!qspi_open(NRF_QSPI_READOC_FASTREAD, NRF_QSPI_WRITEOC_PP))
@@ -115,14 +179,11 @@ bool qspi_flash_init(void)
         return false;
     }
 
-    /* Release the W25Q from Deep Power-Down before the first opcode. The
-     * application parks the chip in DPD (0xB9) for its low-power steady
-     * state, and DPD persists across the MCU soft-reset that enters the
-     * bootloader -- without this wake the JEDEC read below comes back
-     * 0x000000 and init fails. In standby the chip ignores every opcode
-     * except 0xAB, and 0xAB is a no-op on an already-awake chip, so this is
-     * always safe. tRES1 (DPD->standby) is ~3 us; 50 us matches the margin
-     * the application-side FotaQspi driver uses. */
+    /* Belt-and-braces second DPD release via the QSPI cinstr path. The GPIO
+     * bit-bang in qspi_wake_from_dpd_gpio() (run before nrfx_qspi_init) is what
+     * actually wakes the chip across a soft reset now -- nrfx_qspi_init would
+     * otherwise time out before this line was ever reached. By here the chip
+     * is already awake, so this 0xAB is a no-op; kept harmless + cheap. */
     (void)cinstr_xfer(W25Q_CMD_RELEASE_DPD, NRF_QSPI_CINSTR_LEN_1B, NULL, NULL);
     NRFX_DELAY_US(50);
 

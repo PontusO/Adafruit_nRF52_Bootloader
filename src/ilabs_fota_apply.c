@@ -32,24 +32,13 @@
  *   write Nordic bootloader_settings.bank_0_crc        [single atomic flip - new image is live]
  *      |
  *      v
- *   persist FOTA settings: clear UPDATE_PENDING, set BOOT_CONFIRM_REQUIRED,
- *   zero retry & boot_attempt_count, update versions
+ *   persist FOTA settings: clear UPDATE_PENDING, zero retry, update versions
  *
- * == BOOT_CONFIRM_REQUIRED path (do_rollback / no-op) ==
- *
- *   read settings
- *      |
- *      v
- *   bump boot_attempt_count
- *      |
- *      v
- *   if count < MAX_BOOT_ATTEMPTS -> persist & return    [give the new image another shot]
- *      |
- *      v
- *   slot_verify(backup), copy, verify-in-place, update bootloader_settings
- *      |
- *      v
- *   clear BOOT_CONFIRM_REQUIRED, zero count, record ROLLED_BACK, persist
+ * The boot-confirm watchdog (BOOT_CONFIRM_REQUIRED / boot_attempt_count /
+ * do_rollback) was REMOVED. The application no longer confirms boot, so the
+ * bootloader does not auto-roll-back. A completed-but-bad image is recovered
+ * by a corrective FOTA or a UF2/SWD reflash; the backup slot is still written
+ * on every swap and remains available for manual restore.
  */
 
 #include "ilabs_fota_apply.h"
@@ -224,7 +213,7 @@ static uint8_t save_current_app_to_backup_slot(uint32_t app_fw_version,
  * the QSPI slot's payload (at slot_base_addr + ILABS_SLOT_HEADER_SIZE)
  * into the internal app region.
  *
- * Used by both do_swap (slot_base = DOWNLOAD_SLOT) and do_rollback
+ * Used by do_swap (slot_base = DOWNLOAD_SLOT) and ilabs_fota_backup_restore
  * (slot_base = BACKUP_SLOT) — same internal-flash erase + copy machinery.
  *
  * Pages erased = ceil(payload_size / CODE_PAGE_SIZE). nrfx_nvmc operates
@@ -361,50 +350,25 @@ static uint8_t do_swap(ilabs_fota_settings_t *settings, bool *out_backup_saved)
     return ILABS_FOTA_STATUS_OK;
 }
 
-/* Watchdog-triggered rollback: restore the backup slot's image into
- * internal flash. Mirror of do_swap, sourcing from the backup slot
- * instead of the download slot, and skipping the save-backup step (the
- * backup already exists; the current internal app is the one we're
- * abandoning). */
-static uint8_t do_rollback(ilabs_fota_settings_t *settings)
-{
-    ilabs_fota_slot_header_t backup_hdr;
-
-    uint8_t status = ilabs_fota_slot_verify(ILABS_FOTA_BACKUP_SLOT_ADDR,
-                                              ILABS_SLOT_TYPE_BACKUP,
-                                              0u,  /* no version floor on rollback */
-                                              &backup_hdr);
-    if (status != ILABS_FOTA_STATUS_OK) return status;
-
-    if (backup_hdr.payload_size > APP_SLOT_CAPACITY)
-    {
-        return ILABS_FOTA_STATUS_HEADER_INVALID;
-    }
-
-    status = copy_qspi_slot_to_internal_app(ILABS_FOTA_BACKUP_SLOT_ADDR,
-                                            backup_hdr.payload_size);
-    if (status != ILABS_FOTA_STATUS_OK) return status;
-
-    uint16_t app_bank_0_crc = 0;
-    status = verify_internal_app(backup_hdr.payload_size,
-                                 backup_hdr.payload_sha256,
-                                 &app_bank_0_crc);
-    if (status != ILABS_FOTA_STATUS_OK) return status;
-
-    update_bootloader_settings(app_bank_0_crc, backup_hdr.payload_size);
-
-    settings->current_app_fw_version = backup_hdr.fw_version;
-    return ILABS_FOTA_STATUS_OK;
-}
-
-/* The settings-resident logic of check_and_apply: handles both the
- * update-pending path and the watchdog path. Split out so the public
- * function can own QSPI init/deinit symmetrically without goto. */
+/* The settings-resident logic of check_and_apply: handles the update-pending
+ * swap. Split out so the public function can own QSPI init/deinit
+ * symmetrically without goto. */
 static uint8_t dispatch(ilabs_fota_settings_t *settings)
 {
-    /* Update-pending path takes precedence. A fresh UPDATE_PENDING from
-     * the app implicitly supersedes a still-unconfirmed prior FOTA: the
-     * new image's confirmation budget restarts at zero. */
+    /* One-time cleanup of stale boot-confirm watchdog state written by an
+     * older bootloader. The watchdog was removed and the app no longer
+     * confirms boot, so a lingering flag / count would otherwise sit set
+     * forever. Only writes when actually dirty. */
+    if ((settings->flags & ILABS_FOTA_FLAG_BOOT_CONFIRM_REQUIRED) ||
+        (settings->boot_attempt_count != 0))
+    {
+        settings->flags             &= ~ILABS_FOTA_FLAG_BOOT_CONFIRM_REQUIRED;
+        settings->boot_attempt_count = 0;
+        ilabs_fota_settings_write(settings);
+    }
+
+    /* Update-pending path: the app set UPDATE_PENDING and reset. Verify the
+     * download, back up the current app, swap it in. */
     if (settings->flags & ILABS_FOTA_FLAG_UPDATE_PENDING)
     {
         if (settings->swap_retry_count >= ILABS_FOTA_MAX_SWAP_RETRY)
@@ -427,11 +391,9 @@ static uint8_t dispatch(ilabs_fota_settings_t *settings)
 
         if (result == ILABS_FOTA_STATUS_OK)
         {
-            settings->flags             &= ~ILABS_FOTA_FLAG_UPDATE_PENDING;
-            settings->flags             |=  ILABS_FOTA_FLAG_BOOT_CONFIRM_REQUIRED;
-            settings->swap_retry_count   = 0;
-            settings->boot_attempt_count = 0;  /* watchdog starts fresh */
-            settings->last_status_code   = ILABS_FOTA_STATUS_OK;
+            settings->flags           &= ~ILABS_FOTA_FLAG_UPDATE_PENDING;
+            settings->swap_retry_count = 0;
+            settings->last_status_code = ILABS_FOTA_STATUS_OK;
         }
         else
         {
@@ -442,38 +404,11 @@ static uint8_t dispatch(ilabs_fota_settings_t *settings)
         return result;
     }
 
-    /* Watchdog path: prior FOTA succeeded but the app hasn't yet
-     * confirmed boot. Each boot increments the counter; if it hits MAX,
-     * roll back to the backup slot. */
-    if (settings->flags & ILABS_FOTA_FLAG_BOOT_CONFIRM_REQUIRED)
-    {
-        settings->boot_attempt_count++;
-
-        if (settings->boot_attempt_count >= ILABS_FOTA_MAX_BOOT_ATTEMPTS)
-        {
-            uint8_t rb_status = do_rollback(settings);
-
-            /* Clear the flag regardless of rollback success: if the backup
-             * is gone or corrupt, the operator needs to recover via
-             * SWD / BLE-DFU — keeping the flag set would loop us on the
-             * rollback attempt forever. */
-            settings->flags             &= ~ILABS_FOTA_FLAG_BOOT_CONFIRM_REQUIRED;
-            settings->boot_attempt_count = 0;
-            settings->last_status_code   = (rb_status == ILABS_FOTA_STATUS_OK)
-                                               ? ILABS_FOTA_STATUS_ROLLED_BACK
-                                               : rb_status;
-            ilabs_fota_settings_write(settings);
-            return (rb_status == ILABS_FOTA_STATUS_OK)
-                       ? ILABS_FOTA_STATUS_ROLLED_BACK
-                       : rb_status;
-        }
-
-        /* Under the threshold — just bump and persist. */
-        ilabs_fota_settings_write(settings);
-        return ILABS_FOTA_STATUS_OK;
-    }
-
-    /* Nothing to do — no update pending, no watchdog state. */
+    /* No update pending. The boot-confirm watchdog was removed: the
+     * bootloader no longer auto-rolls-back, and the application has no
+     * boot-policy role. Recovery from a completed-but-bad image is a
+     * corrective FOTA or a UF2/SWD reflash; the backup slot is still
+     * written on each swap and remains available for manual restore. */
     return ILABS_FOTA_STATUS_OK;
 }
 
