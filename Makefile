@@ -424,7 +424,7 @@ INC_PATHS = $(addprefix -I,$(IPATH))
 .PHONY: all clean flash flash-dfu flash-sd flash-mbr dfu-flash sd mbr gdbflash gdb
 
 # default target to build
-all: $(BUILD)/$(OUT_NAME).out $(BUILD)/$(OUT_NAME)_nosd.hex $(BUILD)/update-$(OUT_NAME)_nosd.uf2 $(BUILD)/$(MERGED_FILE).hex $(BUILD)/$(MERGED_FILE).zip
+all: $(BUILD)/$(OUT_NAME).out $(BUILD)/$(OUT_NAME)_nosd.hex $(BUILD)/update-$(OUT_NAME)_nosd.uf2 $(BUILD)/$(MERGED_FILE).hex $(BUILD)/$(MERGED_FILE).zip $(BUILD)/bl_only.hex
 
 # Print out the value of a make variable.
 # https://stackoverflow.com/questions/16467718/how-to-print-out-a-variable-in-makefile
@@ -472,6 +472,15 @@ $(BUILD)/$(OUT_NAME).hex: $(BUILD)/$(OUT_NAME).out
 $(BUILD)/$(OUT_NAME)_nosd.hex: $(BUILD)/$(OUT_NAME).hex
 	@echo Create $(notdir $@)
 	@python3 tools/hexmerge.py --overlap=replace -o $@ $< $(MBR_HEX)
+
+# Bootloader-only hex: the bootloader flash region with the UICR records
+# (0x10001014 bootloader-start / 0x10001018 MBR-params) stripped -- for
+# SWD-flashing JUST the bootloader onto a provisioned device without
+# touching UICR (which may hold app credentials), the MBR or the
+# SoftDevice:  pyocd flash --target nrf52840 --erase=sector bl_only.hex
+$(BUILD)/bl_only.hex: $(BUILD)/$(OUT_NAME).hex
+	@echo Create $(notdir $@)
+	@python3 tools/hexmerge.py -r :FFFFF -o $@ $<
 
 # Bootolader self-update uf2
 $(BUILD)/update-$(OUT_NAME)_nosd.uf2: $(BUILD)/$(OUT_NAME)_nosd.hex

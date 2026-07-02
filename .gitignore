@@ -66,3 +66,4 @@ TAGS
 
 .DS_Store
 Makefile.user
+bl_only.hex
